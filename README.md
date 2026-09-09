@@ -73,5 +73,11 @@ retail_inventory/
 - inventory risk alerts
 - reorder recommendations based on demand and stock levels
 
+## Model Output Snapshot
+
+![StockWise dashboard preview](docs/stockwise-dashboard.png)
+
+This dashboard shows the live Streamlit model interface for inventory forecasting, alert generation, and reorder recommendations.
+
 ## Documentation
 For a detailed project summary, see [PROJECT_INFO.md](PROJECT_INFO.md).
