@@ -5,6 +5,145 @@ from functools import reduce
 from pyspark.sql import DataFrame
 
 
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LinearRegression as SklearnLinearRegression
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from xgboost import XGBRegressor
+
+
+_ENSEMBLE_FEATURES = [
+    "lag_7", "lag_14", "lag_30",
+    "rolling_avg_7", "rolling_avg_14", "rolling_avg_30",
+    "day_of_week_sin", "day_of_week_cos", "day_of_year_sin", "day_of_year_cos",
+    "demand_forecast",
+]
+
+
+def _metrics(actual, predicted):
+    actual = np.asarray(actual, dtype=float)
+    predicted = np.asarray(predicted, dtype=float)
+    rmse = float(np.sqrt(mean_squared_error(actual, predicted)))
+    nonzero = actual != 0
+    mape = float(np.mean(np.abs((actual[nonzero] - predicted[nonzero]) / actual[nonzero])) * 100) if nonzero.any() else None
+    return {
+        "r2": float(r2_score(actual, predicted)) if len(actual) >= 2 else None,
+        "mae": float(mean_absolute_error(actual, predicted)),
+        "rmse": rmse,
+        "mape": mape,
+        "forecast_accuracy_percent": float(100 - mape) if mape is not None else None,
+    }
+
+
+def train_ensemble_forecaster(frame):
+    """Train and validate a linear, random-forest, and XGBoost demand ensemble."""
+    if len(frame) < 3:
+        raise ValueError("At least 3 usable dated demand records are required for time-based validation.")
+    features = [name for name in _ENSEMBLE_FEATURES if name in frame.columns]
+    if "price" in frame.columns:
+        features.append("price")
+    data = frame.sort_values("date").reset_index(drop=True)
+    unique_dates = data["date"].drop_duplicates().sort_values().tolist()
+    if len(unique_dates) < 2:
+        raise ValueError("At least 2 distinct dates are required for time-based validation.")
+    train_date_count = min(max(int(len(unique_dates) * 0.8), 1), len(unique_dates) - 1)
+    validation_start = unique_dates[train_date_count]
+    train = data[data["date"] < validation_start]
+    validation = data[data["date"] >= validation_start]
+    if train.empty or validation.empty:
+        raise ValueError("Not enough records to create a time-based validation split.")
+
+    def build_models():
+        return {
+            "model_1": SklearnLinearRegression(),
+            "model_2": RandomForestRegressor(n_estimators=120, min_samples_leaf=2, random_state=42, n_jobs=-1),
+            "model_3": XGBRegressor(
+                n_estimators=100, max_depth=4, learning_rate=0.05,
+                objective="reg:squarederror", random_state=42, n_jobs=2,
+                verbosity=0,
+            ),
+        }
+
+    validation_models = build_models()
+    for model in validation_models.values():
+        model.fit(train[features], train["daily_units_sold"])
+    validation_predictions = {
+        name: np.maximum(model.predict(validation[features]), 0)
+        for name, model in validation_models.items()
+    }
+    model_metrics = {
+        name: _metrics(validation["daily_units_sold"], prediction)
+        for name, prediction in validation_predictions.items()
+    }
+    rmse_values = np.array([model_metrics[name]["rmse"] for name in validation_models], dtype=float)
+    inverse = 1 / np.maximum(rmse_values, 1e-8)
+    weights = inverse / inverse.sum()
+    ensemble_validation = sum(
+        weight * validation_predictions[name]
+        for name, weight in zip(validation_models, weights)
+    )
+    model_metrics["ensemble"] = _metrics(validation["daily_units_sold"], ensemble_validation)
+
+    fitted_models = build_models()
+    for model in fitted_models.values():
+        model.fit(data[features], data["daily_units_sold"])
+    return {
+        "models": fitted_models,
+        "features": features,
+        "weights": dict(zip(fitted_models, weights.tolist())),
+        "metrics": model_metrics,
+        "validation_rows": len(validation),
+    }
+
+
+def forecast_ensemble(trained, frame, horizon=7):
+    """Recursively forecast future daily demand for each store/product."""
+    if horizon < 1:
+        raise ValueError("Forecast horizon must be at least one day.")
+    output = []
+    feature_columns = trained["features"]
+    models = trained["models"]
+    for (store_id, product_id), group in frame.groupby(["store_id", "product_id"], sort=False):
+        group = group.sort_values("date")
+        history = group["daily_units_sold"].astype(float).tolist()
+        last = group.iloc[-1]
+        for offset in range(1, horizon + 1):
+            date = last["date"] + pd.Timedelta(days=offset)
+            row = {
+                "lag_7": history[-7] if len(history) >= 7 else 0,
+                "lag_14": history[-14] if len(history) >= 14 else 0,
+                "lag_30": history[-30] if len(history) >= 30 else 0,
+                "rolling_avg_7": float(np.mean(history[-7:])) if history else 0,
+                "rolling_avg_14": float(np.mean(history[-14:])) if history else 0,
+                "rolling_avg_30": float(np.mean(history[-30:])) if history else 0,
+                "day_of_week_sin": float(np.sin(2 * np.pi * date.dayofweek / 7)),
+                "day_of_week_cos": float(np.cos(2 * np.pi * date.dayofweek / 7)),
+                "day_of_year_sin": float(np.sin(2 * np.pi * date.dayofyear / 365.25)),
+                "day_of_year_cos": float(np.cos(2 * np.pi * date.dayofyear / 365.25)),
+            }
+            if "price" in feature_columns:
+                row["price"] = float(last.get("price", 0))
+            if "demand_forecast" in feature_columns:
+                row["demand_forecast"] = float(last.get("demand_forecast", 0))
+            values = pd.DataFrame([{name: row.get(name, 0) for name in feature_columns}])
+            predictions = {
+                name: max(0.0, float(model.predict(values)[0]))
+                for name, model in models.items()
+            }
+            predictions["ensemble"] = sum(
+                trained["weights"][name] * predictions[name] for name in models
+            )
+            output.append({
+                "date": date,
+                "store_id": store_id,
+                "product_id": product_id,
+                **{f"{name}_prediction": value for name, value in predictions.items()},
+            })
+            history.append(predictions["ensemble"])
+    return pd.DataFrame(output)
+
+
 def train_demand_model(df):
     """
     Train a Spark ML model to forecast demand using numeric + encoded categorical features.

@@ -12,16 +12,19 @@ StockWise addresses this by analyzing historical inventory and sales patterns to
 
 ## Core Features
 - End-to-end inventory data preprocessing in PySpark
-- Demand forecasting using machine learning and time-based features
+- Dynamic CSV schema detection and time-series feature engineering
+- Demand forecasting using a linear model, random forest, and XGBoost ensemble
 - Inventory alerts for stockout, normal, and overstock conditions
 - Reorder quantity recommendations based on lead time and safety stock
-- Interactive dashboard for operational monitoring and analysis
+- FastAPI upload-analysis backend with CORS support
+- Interactive dashboard with demand trends, risk distribution, stock-vs-demand, and reorder charts
 
 ## Technologies Used
 - Python
 - PySpark
 - Pandas, NumPy
-- Machine Learning (Spark ML / regression-based forecasting)
+- FastAPI
+- Machine Learning (Spark ML, scikit-learn, XGBoost)
 - Streamlit for dashboard experience
 - SQL-friendly data modeling concepts for analytical workflows
 
@@ -34,7 +37,8 @@ retail_inventory/
 ├── README.md
 ├── PROJECT_INFO.md
 ├── requirements.txt
-├── streamlit_app.py
+├── api.py
+├── app.py
 ├── data/
 │   └── retail_store_inventory.csv
 └── src/
@@ -64,8 +68,32 @@ retail_inventory/
    ```
 4. Run the Streamlit app:
    ```bash
-   streamlit run streamlit_app.py
+   streamlit run app.py
    ```
+   The dashboard does not load the bundled CSV automatically. Upload a CSV in the dashboard and select **Analyze CSV**. Automatic column detection is available, with an optional JSON column-mapping override.
+5. Or start the upload-analysis API:
+   ```bash
+   uvicorn api:app --host 127.0.0.1 --port 8000
+   ```
+
+## FastAPI upload API
+`POST /api/analyze` accepts a multipart `file` CSV upload and returns detected column mappings, time-based validation metrics for a linear regressor, random forest, XGBoost, and their inverse-RMSE-weighted ensemble, inventory KPIs, forecast chart data, and item-level reorder recommendations.
+
+Optional multipart fields:
+- `horizon`: forecast length in days (1–90, default 7)
+- `column_mapping`: JSON object mapping canonical names (`date`, `product_id`, `daily_units_sold`, `inventory_level`, `lead_time_days`, `price`, `store_id`) to CSV headers
+
+The four required fields (`date`, `product_id`, `daily_units_sold`, `inventory_level`) are detected from common header names. Use `GET /health` for a service health check and `/docs` for interactive API documentation.
+
+## Forecasting ensemble
+The upload API trains three regressors on engineered demand-history and calendar features:
+- **Linear Regression** (scikit-learn)
+- **Random Forest Regressor** (scikit-learn)
+- **XGBoost Regressor**
+
+Validation uses a chronological 80/20 holdout split by date. The final ensemble combines the three model predictions with weights inversely proportional to each model's validation RMSE. The API reports R², MAE, RMSE, MAPE, and forecast accuracy (`100 - MAPE`) for every model and the ensemble. The legacy Streamlit pipeline continues to use its PySpark Linear Regression model.
+
+When an uploaded CSV contains a separate `Demand Forecast` column, it is retained as a predictor. For valid evaluation, this value must have been available before the corresponding actual sales; a forecast computed from actual sales would leak target information and inflate validation scores.
 
 ## Expected Outputs
 - cleaned and transformed inventory data

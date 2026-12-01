@@ -1,7 +1,67 @@
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
+import numpy as np
+import pandas as pd
 
-def preprocess_inventory_sales(df):
+
+def _preprocess_pandas_inventory(df, column_mapping=None):
+    from src.data_ingestion import detect_schema
+
+    schema = detect_schema(df.columns, overrides=column_mapping)
+    rename_map = {source: canonical for canonical, source in schema.items()}
+    frame = df.rename(columns=rename_map).copy()
+    frame["date"] = pd.to_datetime(frame["date"], format="mixed", dayfirst=True, errors="coerce")
+    frame["daily_units_sold"] = pd.to_numeric(frame["daily_units_sold"], errors="coerce")
+    frame["inventory_level"] = pd.to_numeric(frame["inventory_level"], errors="coerce")
+    frame = frame.dropna(subset=["date", "daily_units_sold"])
+    frame["daily_units_sold"] = frame["daily_units_sold"].clip(lower=0)
+    frame["inventory_level"] = frame["inventory_level"].fillna(0).clip(lower=0)
+    if "store_id" not in frame:
+        frame["store_id"] = "default"
+    else:
+        frame["store_id"] = frame["store_id"].fillna("default").astype(str)
+    frame["product_id"] = frame["product_id"].fillna("unknown").astype(str)
+    for column in ("lead_time_days", "price", "demand_forecast"):
+        if column in frame:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+            frame[column] = frame[column].fillna(frame[column].median() if frame[column].notna().any() else 0)
+    keys = ["store_id", "product_id", "date"]
+    aggregations = {
+        "daily_units_sold": "sum",
+        "inventory_level": "last",
+    }
+    if "lead_time_days" in frame:
+        aggregations["lead_time_days"] = "last"
+    if "price" in frame:
+        aggregations["price"] = "mean"
+    if "demand_forecast" in frame:
+        aggregations["demand_forecast"] = "mean"
+    frame = frame.groupby(keys, as_index=False, sort=True).agg(aggregations)
+    frame = frame.sort_values(keys).reset_index(drop=True)
+
+    groups = frame.groupby(["store_id", "product_id"], sort=False)["daily_units_sold"]
+    for lag in (7, 14, 30):
+        frame[f"lag_{lag}"] = groups.shift(lag).fillna(0)
+    for window in (7, 14, 30):
+        frame[f"rolling_avg_{window}"] = (
+            groups.transform(
+                lambda values: values.shift(1).rolling(window=window, min_periods=1).mean()
+            ).fillna(0)
+        )
+    frame["day_of_week"] = frame["date"].dt.dayofweek
+    frame["day_of_week_sin"] = np.sin(2 * np.pi * frame["day_of_week"] / 7)
+    frame["day_of_week_cos"] = np.cos(2 * np.pi * frame["day_of_week"] / 7)
+    frame["day_of_year_sin"] = np.sin(2 * np.pi * frame["date"].dt.dayofyear / 365.25)
+    frame["day_of_year_cos"] = np.cos(2 * np.pi * frame["date"].dt.dayofyear / 365.25)
+    frame.attrs["detected_schema"] = schema
+    return frame
+
+
+def preprocess_inventory_sales(df, column_mapping=None):
+    """Prepare inventory sales data from either Pandas or the legacy Spark pipeline."""
+    if isinstance(df, pd.DataFrame):
+        return _preprocess_pandas_inventory(df, column_mapping=column_mapping)
+
     """
     Preprocess StockWise dataset for forecasting & stock analysis.
     Adjusted for columns: Date, Store ID, Product ID, Category, Region, etc.

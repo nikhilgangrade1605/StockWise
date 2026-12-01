@@ -5,4 +5,9 @@ scikit-learn
 matplotlib
 seaborn
 streamlit
+fastapi
+uvicorn
+python-multipart
+xgboost
+plotly
 
