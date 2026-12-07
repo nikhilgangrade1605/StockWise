@@ -1,5 +1,5 @@
 # StockWise – Predictive Inventory & Supply Chain Analytics
-
+link for demo - https://stockwise-7ttxebdsfbcvqsx8umcufw.streamlit.app/
 ## Overview
 StockWise is a Python-based inventory intelligence project focused on forecasting demand, reducing stockouts, and improving inventory efficiency across retail operations. The workflow combines data preprocessing, statistical analysis, machine learning, and alert generation to support smarter purchasing and replenishment decisions.
 
